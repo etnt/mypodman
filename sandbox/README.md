@@ -12,20 +12,21 @@ The sandbox does not hold your real API keys. A separate credential proxy contai
 ## Quick start
 
 1. Install Podman. Then start the Podman service or Podman Machine.
-2. Build the image:
+2. Start Ollama on the host. Make sure that `http://127.0.0.1:11434/api/version` answers on the host.
+3. Build the image:
 
    ```sh
    ./sandbox/sandbox-wizard.sh build
    ```
 
-3. Change to the project directory that you want to use in the sandbox.
-4. Create the sandbox:
+4. Change to the project directory that you want to use in the sandbox.
+5. Create the sandbox:
 
    ```sh
    ./sandbox/sandbox-wizard.sh create
    ```
 
-5. Enter the running sandbox. Replace `<container-name>` with the name of your sandbox:
+6. Enter the running sandbox. Replace `<container-name>` with the name of your sandbox:
 
    ```sh
    ./sandbox/sandbox-wizard.sh enter <container-name>
@@ -38,7 +39,8 @@ Run `./sandbox/sandbox-wizard.sh help` to see the list of commands. Run the wiza
 The image uses `debian:testing-slim`. It includes these tools:
 
 - C build tools, Erlang, Node.js, and Python
-- `sudo`, Git, jj, Helix, GitHub CLI, GitHub Copilot CLI, and pi
+- `sudo`, Git, jj, Helix, GitHub CLI, GitHub Copilot CLI, pi, and pi-gvs5h
+- Chromium and `chrome-devtools-mcp` for browser tools
 - ripgrep (`rg`), fd (`fd`), and common shell and SSH tools
 
 The image installs ripgrep and fd from Debian packages. pi uses them without a download. A download fails because the sandbox has no direct network access.
@@ -49,20 +51,120 @@ The image installs `gh` from the signed Debian repository of GitHub. It pins the
 
 - Node.js 24.21.0
 - Copilot CLI 1.0.93
-- pi 1.1.0
 - Helix 25.07.1
 
-To choose another release, set the build argument `NODE_VERSION`, `COPILOT_CLI_VERSION`, `PI_VERSION`, or `HELIX_VERSION`.
+The default build arguments select the latest pi release, the latest `main` revision of pi-gvs5h, and the latest `chrome-devtools-mcp` release. Podman can reuse cached install layers. A cached layer can keep an older release. Run `pi update` and `pi update --extensions` in the sandbox to get current releases. Use `PI_VERSION`, `PI_GVS5H_SOURCE`, and `CHROME_DEVTOOLS_MCP_VERSION` to pin these packages. The other version arguments are `NODE_VERSION`, `COPILOT_CLI_VERSION`, and `HELIX_VERSION`.
 
 To reduce image size, Helix keeps grammars for the requested languages and common project files. A grammar is the set of syntax rules for one language.
 
 The build command also builds the credential proxy image. The wizard uses this image to start the credential proxy container. See [How the sandbox and the credential proxy work together](#how-the-sandbox-and-the-credential-proxy-work-together).
 
-pi comes from the `@earendil-works/pi-coding-agent` package. It installs in `/opt/pi`, which the sandbox user owns. To update pi, run `pi update` in the sandbox. The update works through the credential proxy. The proxy permits `pi.dev` and `registry.npmjs.org`. A rebuilt image returns pi to the pinned version.
+pi comes from the `@earendil-works/pi-coding-agent` package. It installs in `/opt/pi`, which the sandbox user owns. Run `pi update` in the sandbox to update it. The update works through the credential proxy. The proxy permits `pi.dev` and `registry.npmjs.org`.
 
-GitHub CLI and Copilot CLI can save authentication data in the mounted home. When the credential proxy is active, pi stores its provider configuration and sessions in the container at `/var/lib/sandbox/pi-agent`.
+The pi-gvs5h package comes from `git:github.com/srossitto79/pi-gvs5h`. It is not on the public npm registry. The default source tracks the `main` branch. To use another source or a pinned git ref, set `PI_GVS5H_SOURCE`. Run `pi update --extensions` in an existing sandbox to update the package.
+
+GitHub CLI and Copilot CLI can save authentication data in the mounted home. Pi stores its provider configuration, package files, and sessions in the container at `/var/lib/sandbox/pi-agent`. This location is separate from the mounted home.
 
 Do not use the pi `/login` command with a real API key. The key would be readable inside the sandbox. Before you commit the project, review the `.config` and `.copilot` directories.
+
+## Host Ollama access
+
+The wizard gives pi access to the Ollama server on the host. The host server must listen on port 11434. Inside the sandbox, use `http://containers.internal:11434` as the server address. Pi uses `http://containers.internal:11434/v1` as its OpenAI-compatible endpoint.
+
+Recreate sandboxes that were created before this change. Podman adds the required host alias only during creation. In clone mode, save needed files before you remove the old container.
+
+The name `containers.internal` resolves to loopback inside the sandbox. A second loopback bridge listens on port 11434. It sends requests through the shared Unix socket to the credential proxy. The proxy connects only to `host.containers.internal:11434` on the host. The sandbox still has no external network interface.
+
+The wizard reads the model list from the host each time you enter the sandbox. It writes this list to the private pi configuration. Open `/model` in pi and select a model with the provider `ollama`. If the host server is unavailable, the wizard keeps the last known model list. It also prints a warning.
+
+Test the connection inside the sandbox:
+
+```sh
+curl http://containers.internal:11434/api/version
+curl http://containers.internal:11434/api/tags
+```
+
+## Browser tools
+
+MCP means Model Context Protocol. It lets Pi call tools from a separate program. Pi loads the `chrome` server from `/var/lib/sandbox/pi-agent/mcp.json`. This server uses `chrome-devtools-mcp` and Debian Chromium.
+
+Chromium starts only when a browser tool runs. It uses headless mode and a temporary profile. The browser stops when the Pi session ends. It also stops after 10 minutes without tool calls. The `pi mcp list` command does not start Chromium.
+
+Run this command inside the sandbox to see the browser tools:
+
+```sh
+pi mcp list
+```
+
+The `chrome` server must show `connected`. It provides `evaluate`, `navigate`, and `screenshot` tools. Every `/gvs` worker loads this server too. Workers do not load other project extensions that Pi discovers.
+
+Browser traffic uses `http://127.0.0.1:8765`. The credential proxy allows only its listed destinations. Google Search works. Other websites stay blocked unless the proxy list includes them. Browser tools do not grant general internet access.
+
+Browser JavaScript runs with the permissions of the sandbox user. The container network and proxy allowlist form the security boundary. The browser JavaScript and file URL options are not security boundaries. Do not add Chromium's `--no-sandbox` flag.
+
+## Use pi-gvs5h for a coding task
+
+pi-gvs5h is a pi extension for project work. It plans a goal, assigns tasks to new pi sessions, and runs project checks. A ledger is a saved record of work. The ledger stores tasks and results across pi restarts.
+
+The image installs the package in `/var/lib/sandbox/pi-agent`. The wizard sets `PI_CODING_AGENT_DIR` to this directory. Pi loads the package without another install step.
+
+All six worker roles can read and write files, run shell commands, and use browser tools. These roles are `plan`, `ideate`, `manage`, `work`, `review`, and `finalize`. Planning, review, and finalization are no longer read-only. Shell commands run with the permissions of the sandbox user. These tools do not grant more network access.
+
+Review the files and test results yourself. Do not trust worker summaries. A reviewer can judge the files independently, but the reviewer can also change them.
+
+The sandbox patches the worker at image build time and each time you enter the sandbox. This restores the tools after `pi update --extensions`. The patch also keeps worker turn limits, final reports, and browser cleanup working with Pi 1.11. The patch is safe to run again. It stops with an error if the package source changes in an unexpected way.
+
+If entry stops after an extension update, the package source no longer matches the patch. From the host, run `podman exec <container-name> bash` to open a shell. Restore a compatible pi-gvs5h revision. Then enter again with the wizard. Pin `PI_GVS5H_SOURCE` when you build the image to prevent unexpected updates. Do not disable the patch.
+
+1. Enter the sandbox and change to the project root.
+2. Run `pi list` in the shell. Make sure that the list includes `git:github.com/srossitto79/pi-gvs5h`.
+3. Start `pi` from the project root.
+4. Select a model with `/model`. The new sessions use the stored configuration in `/var/lib/sandbox/pi-agent/models.json`.
+5. Run `/gvs init` inside pi. This command creates `.pi/gvs.json`.
+6. Edit `.pi/gvs.json`. Add commands that test the project.
+7. Review the limits in `.pi/gvs.json`.
+8. Run `/gvs <goal>` inside pi. Replace `<goal>` with the coding task.
+9. Keep pi open while the workflow runs.
+10. Review the changes and test results before you commit them.
+
+For this repository, `.pi/gvs.json` can contain this configuration:
+
+```json
+{
+  "maxSteps": 8,
+  "maxTokens": 200000,
+  "runTimeoutMs": 1800000,
+  "checkTimeoutMs": 120000,
+  "checks": [
+    {
+      "name": "sandbox tests",
+      "command": "python3",
+      "args": ["-m", "unittest", "discover", "-s", "sandbox/tests", "-v"]
+    }
+  ]
+}
+```
+
+For another project, replace `command` and `args` with its test command. Omitted fields keep their default values. Checks run from the project root. A check passes when its command returns zero.
+
+The package runs each check executable directly. Do not put shell operators in `args`. Use an explicit shell executable if a check needs shell syntax.
+
+The workflow can edit files with an empty `checks` list. It pauses instead of reporting that the goal is complete. Add checks, then run `/gvs resume`.
+
+Use these commands inside pi to manage a run:
+
+- `/gvs status` shows the latest saved state.
+- `/gvs plan` shows the saved plan and task checklist.
+- `/gvs cancel` stops the workflow in the current pi session. It preserves code edits and the ledger.
+- `/gvs resume` recovers a saved run with the current configuration and selected model.
+- `/gvs reset` archives the ledger so a new goal can start. It preserves code edits.
+- `/gvs help` shows the command usage.
+
+The default limits are 8 editing attempts and 200000 reported tokens. Each start or resume has a 30-minute limit. Edit `maxSteps`, `maxTokens`, and `runTimeoutMs` to change these limits. The token limit helps control spending. It is not an exact billing cap.
+
+The package allows one active workflow per project. Pi must remain open. The package does not create commits.
+
+The run state lives in `.pi/gvs/run.json`. Add `.pi/gvs/` to `.gitignore` to keep local run state out of commits. You can share `.pi/gvs.json`. Cancellation preserves code edits. Review the code changes because passing checks do not prove that the goal is complete. Any worker role can change files before cancellation or completion.
 
 ## Workspace mode and identity
 
@@ -89,7 +191,7 @@ The two containers share a Podman volume. A volume is storage that Podman keeps 
 | --- | --- | --- |
 | Real API key | No | Yes. It reads the key from a read-only secret file. |
 | Fake token | Yes. It is in `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. | Yes. It checks each request against this token. |
-| Network access | None. Only loopback works. | Outside access. It forwards only to allowed hosts. |
+| Network access | No external interface. Only loopback and the fixed Ollama bridge work. | Outside access. It forwards only to allowed hosts and the fixed host Ollama port. |
 | Shared socket volume | Yes | Yes |
 | SSH private key | Yes. It is mounted as a read-only secret. | No |
 
@@ -97,7 +199,7 @@ Loopback is the internal address `127.0.0.1`. Programs in the same container use
 
 ### The parts
 
-- **Loopback bridge.** A small program runs inside the sandbox. It listens on `127.0.0.1:8765`. When a tool connects there, the bridge copies the data to the Unix socket. The wizard starts the bridge when it creates, starts, or enters a sandbox.
+- **Loopback bridges.** Small programs run inside the sandbox. One listens on `127.0.0.1:8765` for proxy traffic. The other listens on `127.0.0.1:11434` for Ollama traffic. When a tool connects to either port, the bridge copies the data to the Unix socket. The wizard starts the bridges when it creates, starts, or enters a sandbox.
 - **Proxy address.** The sandbox sets `HTTPS_PROXY` to `http://127.0.0.1:8765`. Git, GitHub CLI, and other tools use this setting. For API providers, the wizard sets the base URL to the bridge address. For example, `http://127.0.0.1:8765/openrouter/api/v1`.
 - **Fake token.** The wizard creates a random token. It sends the token to the sandbox as the API key. The token has no value outside this sandbox. The proxy knows the token, so it can check each request.
 
@@ -125,9 +227,13 @@ The proxy sends traffic only to hosts on its list. It refuses every other destin
 
 - GitHub: `github.com` (SSH and HTTPS), `api.github.com`, `api.githubcopilot.com`, `codeload.github.com`, `cli.github.com`, `uploads.github.com`, and several GitHub download hosts
 - Packages and updates: `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `deb.debian.org`, `security.debian.org`, `nodejs.org`, and `pi.dev`
+- Google Search: `google.com` and `www.google.com` over HTTPS
 - API providers: `openrouter.ai` and `api.openai.com`, only through the API paths that the proxy knows
+- Host Ollama: `host.containers.internal` on port 11434, only for model discovery and inference paths
 
-The sandbox has no route to other places, such as other websites and the Podman gateway. Its requests to these places fail.
+The sandbox has no direct route to other places, such as other websites, other host ports, and the Podman gateway. Its direct requests to these places fail.
+
+Google Search works through the proxy. For example, run `curl -L 'https://www.google.com/search?q=podman'`. Google sees the search text and the network address of the proxy container. The proxy allows all HTTPS paths on the two Google hosts, not only the search path. Websites in the search results remain blocked unless you add them to the list.
 
 ### Check the setup
 
@@ -140,7 +246,7 @@ curl -i https://openrouter.ai
 
 The first command prints the fake token, not the real key. The second command fails, because the sandbox has no direct internet access.
 
-The wizard also runs a check after it creates a sandbox. The check confirms three things: loopback is the only network interface, a direct internet connection fails, and the proxy answers through the bridge. If the check fails, remove the sandbox with `rm`.
+The wizard also runs a check after it creates a sandbox. The check confirms that loopback is the only network interface. It also confirms that direct internet access fails. The proxy and host Ollama server must answer through their bridges. If the check fails, remove the sandbox with `rm`.
 
 ## API and SSH secrets
 
@@ -207,8 +313,24 @@ The `commit` command saves the changes in the container layer as a new image. In
 
 ## Network access
 
-The sandbox runs with `--network none`. It has no network interface except loopback. It cannot make direct network connections. All of its outside traffic goes through the loopback bridge to the credential proxy. The proxy sends traffic only to hosts on its list. For the list of allowed hosts, see [What the proxy blocks](#what-the-proxy-blocks).
+The sandbox runs with `--network none`. It has no network interface except loopback. It cannot make direct network connections. All outside traffic goes through loopback bridges to the credential proxy. The proxy sends traffic only to hosts on its list and to the fixed host Ollama port. For the allowed hosts, see [What the proxy blocks](#what-the-proxy-blocks).
 
 Allowed hosts can still carry data out of the sandbox. For example, code can send files to a GitHub repository that you do not control. The proxy protects API keys. It does not stop code from sending files that it can read.
 
 Set a spending limit for each API key at the provider. The sandbox can use the key through the proxy, so it can spend your quota.
+
+## Tests
+
+Run the unit tests on the host:
+
+```sh
+python3 -m unittest discover -s sandbox/tests -v
+```
+
+After you build the image, run the worker runtime test:
+
+```sh
+./sandbox/tests/run_gvs_worker_runtime.sh
+```
+
+The runtime test uses a temporary container and a local test model. It needs no external AI service. It checks all six roles, file and shell tools, browser startup, browser proxy settings, turn limits, and process cleanup. Set `SANDBOX_IMAGE` to test another image.

@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "chrome": {
+      "command": "/usr/local/bin/node",
+      "args": [
+        "/opt/chrome-devtools-mcp/node_modules/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js",
+        "--executablePath=/usr/bin/chromium",
+        "--headless",
+        "--isolated",
+        "--proxyServer=http://127.0.0.1:8765",
+        "--slim",
+        "--no-file-navigations",
+        "--no-usage-statistics",
+        "--no-performance-crux",
+        "--idleTimeout=10m"
+      ],
+      "exposure": "direct",
+      "description": "Headless Chromium with a temporary profile. Remote sites must pass the sandbox proxy allowlist."
+    }
+  }
+}

@@ -30,6 +30,8 @@ CONNECT_TIMEOUT_SECONDS = 15
 # Requests that name the proxy itself in absolute form (for example through
 # an HTTP proxy setting) are accepted. The destination is never taken from them.
 LOCAL_AUTHORITY_HOSTS = {"127.0.0.1", "localhost", "credential-proxy"}
+OLLAMA_HOST_ALIAS = "containers.internal"
+OLLAMA_PORT = 11434
 
 PROVIDERS = {
     "openrouter": {
@@ -63,6 +65,26 @@ PROVIDERS = {
             },
         },
     },
+    # This provider is selected by the Host header, not by a path prefix.
+    # The sandbox resolves this fixed alias to its loopback Ollama bridge.
+    "ollama": {
+        "upstream_host": "host.containers.internal",
+        "upstream_port": OLLAMA_PORT,
+        "upstream_scheme": "http",
+        "requires_credential": False,
+        "methods": {
+            "GET": {"/api/tags", "/api/version", "/v1/models"},
+            "HEAD": {"/api/tags", "/api/version", "/v1/models"},
+            "POST": {
+                "/api/chat",
+                "/api/generate",
+                "/api/embed",
+                "/api/embeddings",
+                "/v1/chat/completions",
+                "/v1/embeddings",
+            },
+        },
+    },
 }
 
 CONNECT_ALLOWLIST = {
@@ -84,6 +106,8 @@ CONNECT_ALLOWLIST = {
     ("files.pythonhosted.org", 443),
     ("nodejs.org", 443),
     ("pi.dev", 443),
+    ("google.com", 443),
+    ("www.google.com", 443),
 }
 
 REQUEST_HEADERS = {
@@ -227,16 +251,31 @@ class CredentialProxyHandler(BaseHTTPRequestHandler):
         provider_name = ""
         provider: dict[str, object] | None = None
         upstream_path = ""
-        for candidate_name, candidate in PROVIDERS.items():
-            prefix = str(candidate["route_prefix"])
-            if parsed.path == prefix or parsed.path.startswith(prefix + "/"):
-                provider_name = candidate_name
-                provider = candidate
-                suffix = parsed.path[len(prefix) :]
-                upstream_path = str(candidate["upstream_prefix"]) + suffix
-                if parsed.query:
-                    upstream_path += "?" + parsed.query
-                break
+
+        try:
+            authority = urlsplit("//" + self.headers.get("Host", ""))
+            request_host = authority.hostname
+            request_port = authority.port or 80
+        except ValueError:
+            self.send_error(400, "Invalid Host header")
+            return
+        if request_host == OLLAMA_HOST_ALIAS and request_port == OLLAMA_PORT:
+            provider_name = "ollama"
+            provider = PROVIDERS[provider_name]
+            upstream_path = path
+        else:
+            for candidate_name, candidate in PROVIDERS.items():
+                if "route_prefix" not in candidate:
+                    continue
+                prefix = str(candidate["route_prefix"])
+                if parsed.path == prefix or parsed.path.startswith(prefix + "/"):
+                    provider_name = candidate_name
+                    provider = candidate
+                    suffix = parsed.path[len(prefix) :]
+                    upstream_path = str(candidate["upstream_prefix"]) + suffix
+                    if parsed.query:
+                        upstream_path += "?" + parsed.query
+                    break
         if provider is None:
             self.send_error(404, "API route is not enabled")
             return
@@ -247,18 +286,20 @@ class CredentialProxyHandler(BaseHTTPRequestHandler):
             self.send_error(404, "API route is not enabled")
             return
 
-        sentinel = str(getattr(self.server, "sentinel", ""))
-        authorization = self.headers.get("Authorization", "")
-        supplied = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
-        if not sentinel or not hmac.compare_digest(supplied, sentinel):
-            self.send_error(401, "Use the sandbox proxy token")
-            return
+        api_key = ""
+        if provider.get("requires_credential", True):
+            sentinel = str(getattr(self.server, "sentinel", ""))
+            authorization = self.headers.get("Authorization", "")
+            supplied = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
+            if not sentinel or not hmac.compare_digest(supplied, sentinel):
+                self.send_error(401, "Use the sandbox proxy token")
+                return
 
-        keys = getattr(self.server, "keys", {})
-        api_key = keys.get(provider_name, "")
-        if not api_key:
-            self.send_error(503, "No host credential is configured for this provider")
-            return
+            keys = getattr(self.server, "keys", {})
+            api_key = keys.get(provider_name, "")
+            if not api_key:
+                self.send_error(503, "No host credential is configured for this provider")
+                return
 
         if self.headers.get("Transfer-Encoding"):
             # Chunked request bodies are not decoded. Refuse them rather than
@@ -281,15 +322,24 @@ class CredentialProxyHandler(BaseHTTPRequestHandler):
             for name, value in self.headers.items()
             if name.lower() in REQUEST_HEADERS
         }
-        request_headers["Authorization"] = f"Bearer {api_key}"
+        if api_key:
+            request_headers["Authorization"] = f"Bearer {api_key}"
 
-        upstream: http.client.HTTPSConnection | None = None
+        upstream: http.client.HTTPConnection | None = None
         try:
-            upstream = http.client.HTTPSConnection(
-                str(provider["upstream_host"]),
-                timeout=UPSTREAM_TIMEOUT_SECONDS,
-                context=ssl.create_default_context(),
-            )
+            if provider.get("upstream_scheme", "https") == "http":
+                upstream = http.client.HTTPConnection(
+                    str(provider["upstream_host"]),
+                    port=int(provider.get("upstream_port", 80)),
+                    timeout=UPSTREAM_TIMEOUT_SECONDS,
+                )
+            else:
+                upstream = http.client.HTTPSConnection(
+                    str(provider["upstream_host"]),
+                    port=int(provider.get("upstream_port", 443)),
+                    timeout=UPSTREAM_TIMEOUT_SECONDS,
+                    context=ssl.create_default_context(),
+                )
             upstream.request(self.command, upstream_path, body=body, headers=request_headers)
             response = upstream.getresponse()
             self.send_response(response.status, response.reason)
@@ -307,7 +357,7 @@ class CredentialProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
         except (OSError, http.client.HTTPException):
             if not self.wfile.closed:
-                self.send_error(502, "The provider request failed")
+                self.send_error(502, "The upstream request failed")
         finally:
             if upstream is not None:
                 upstream.close()

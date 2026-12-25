@@ -21,6 +21,9 @@ DEFAULT_PROXY_IMAGE="sandbox-credential-proxy:latest"
 DEFAULT_USER="dev"
 # The sandbox loopback bridge listens on this port. Proxy traffic uses it.
 PROXY_PORT=8765
+OLLAMA_HOST=containers.internal
+OLLAMA_PORT=11434
+OLLAMA_BASE_URL="http://${OLLAMA_HOST}:${OLLAMA_PORT}/v1"
 PROXY_SOCKET_DIR=/run/credential-proxy
 PROXY_SOCKET_PATH=/run/credential-proxy/proxy.sock
 PROXY_TOKEN_TARGET=/run/secrets/sandbox-proxy-token
@@ -398,21 +401,23 @@ start_credential_proxy() {
 }
 
 start_sandbox_bridge() {
-    # The bridge runs detached. If an earlier bridge still holds the port,
-    # the new one exits quietly and the old one keeps serving.
+    # The bridges run detached. If an earlier bridge still holds a port, the
+    # new process exits and the old one keeps serving.
     local name="$1"
     proxy_is_enabled || return 0
     run_podman exec -d "$name" python3 "$BRIDGE_PATH" \
         --listen 127.0.0.1 --port "$PROXY_PORT" --socket "$PROXY_SOCKET_PATH"
+    run_podman exec -d "$name" python3 "$BRIDGE_PATH" \
+        --listen 127.0.0.1 --port "$OLLAMA_PORT" --socket "$PROXY_SOCKET_PATH"
 }
 
 verify_sandbox_isolation() {
     # Checks the sandbox from inside. It has no network interface except
-    # loopback, direct internet access fails, and the proxy answers through
-    # the loopback bridge.
+    # loopback, direct internet access fails, and both fixed services answer
+    # through their loopback bridges.
     local name="$1" check_code
     if [[ "$DRY_RUN" == true ]]; then
-        printf '%b[DRY-RUN] Would verify sandbox isolation.%b\n' "$BLUE" "$NC"
+        printf '%b[DRY-RUN] Would verify sandbox isolation and Ollama access.%b\n' "$BLUE" "$NC"
         return 0
     fi
     check_code="$(cat <<'PY'
@@ -440,18 +445,29 @@ while True:
             print("The loopback bridge to the credential proxy is not reachable: %s" % error)
             sys.exit(1)
         time.sleep(0.5)
+ollama_url = "http://containers.internal:%s/api/version" % sys.argv[2]
+deadline = time.time() + 15
+while True:
+    try:
+        urllib.request.urlopen(ollama_url, timeout=3).read()
+        break
+    except Exception as error:
+        if time.time() > deadline:
+            print("The host Ollama service is not reachable through its bridge: %s" % error)
+            sys.exit(1)
+        time.sleep(0.5)
 PY
 )"
-    if podman exec "$name" python3 -c "$check_code" "$PROXY_PORT"; then
-        printf '%bIsolation check passed.%b\n' "$GREEN" "$NC"
+    if podman exec "$name" python3 -c "$check_code" "$PROXY_PORT" "$OLLAMA_PORT"; then
+        printf '%bIsolation and Ollama checks passed.%b\n' "$GREEN" "$NC"
         return 0
     fi
-    printf '%bIsolation check failed. The sandbox is not isolated as designed.%b\n' "$RED" "$NC" >&2
+    printf '%bIsolation or Ollama check failed.%b\n' "$RED" "$NC" >&2
     return 1
 }
 
 initialize_sandbox() {
-    local name="$1" git_name="${2:-}" git_email="${3:-}" mode="${4:-map}" ssh_secret="${5:-}" openrouter_url="${6:-}" openai_url="${7:-}" shell_payload proxy_enabled=0
+    local name="$1" git_name="${2:-}" git_email="${3:-}" mode="${4:-map}" ssh_secret="${5:-}" openrouter_url="${6:-}" openai_url="${7:-}" ollama_url="${8:-}" shell_payload proxy_enabled=0
     if [[ -n "$PROXY_CONTAINER_NAME" ]]; then
         proxy_enabled=1
     fi
@@ -482,8 +498,11 @@ if [ "$SANDBOX_PROXY_ENABLED" = 1 ]; then
     mv "$HOME/.ssh/config.sandbox-wizard" "$HOME/.ssh/config"
   fi
 fi
-if [ -n "$SANDBOX_OPENROUTER_BASE_URL$SANDBOX_OPENAI_BASE_URL" ] && [ -f /usr/local/lib/sandbox/configure_pi_proxy.py ]; then
+if [ -n "$SANDBOX_OPENROUTER_BASE_URL$SANDBOX_OPENAI_BASE_URL$SANDBOX_OLLAMA_BASE_URL" ] && [ -f /usr/local/lib/sandbox/configure_pi_proxy.py ]; then
   python3 /usr/local/lib/sandbox/configure_pi_proxy.py
+fi
+if [ -f /usr/local/lib/sandbox/configure_gvs_tools.py ]; then
+  python3 /usr/local/lib/sandbox/configure_gvs_tools.py
 fi
 if [ -d "$HOME/.ssh" ]; then
   chmod 700 "$HOME/.ssh"
@@ -500,6 +519,7 @@ fi'
         -e "SANDBOX_PROXY_ENABLED=$proxy_enabled" \
         -e "SANDBOX_OPENROUTER_BASE_URL=$openrouter_url" \
         -e "SANDBOX_OPENAI_BASE_URL=$openai_url" \
+        -e "SANDBOX_OLLAMA_BASE_URL=$ollama_url" \
         "$name" /bin/bash -lc "$shell_payload"
 }
 
@@ -594,6 +614,7 @@ create_sandbox() {
         --label io.mypodman.sandbox=true
         --http-proxy=false
         --network none
+        --add-host "$OLLAMA_HOST:127.0.0.1"
         --userns=keep-id:uid=1000,gid=1000
         --user 1000:1000
         --volume "$PROXY_VOLUME_NAME:$PROXY_SOCKET_DIR"
@@ -602,9 +623,7 @@ create_sandbox() {
     if [[ "$WORKSPACE_MODE" == map ]]; then
         args+=(--volume "$mount_spec")
     fi
-    if ((${#PROXY_PROVIDERS[@]} > 0)); then
-        args+=(--env PI_CODING_AGENT_DIR=/var/lib/sandbox/pi-agent)
-    fi
+    args+=(--env PI_CODING_AGENT_DIR=/var/lib/sandbox/pi-agent)
     if [[ -n "$openrouter_url" ]]; then
         args+=(--env "OPENROUTER_API_KEY=$token" --env "OPENROUTER_BASE_URL=$openrouter_url")
     fi
@@ -628,10 +647,10 @@ create_sandbox() {
         run_podman cp "$HOME_HOST/." "$CONTAINER_NAME:$HOME_CONTAINER/"
         run_podman exec --user 0:0 "$CONTAINER_NAME" chown -R --no-dereference 1000:1000 "$HOME_CONTAINER"
     fi
-    initialize_sandbox "$CONTAINER_NAME" "$GIT_NAME" "$GIT_EMAIL" "$WORKSPACE_MODE" "$SSH_SECRET_NAME" "$openrouter_url" "$openai_url"
-    # Save before the check so a failed sandbox can still be removed with rm.
+    # Save before initialization so a failed sandbox can still be removed.
     save_sandbox_config "$CONTAINER_NAME"
     start_sandbox_bridge "$CONTAINER_NAME"
+    initialize_sandbox "$CONTAINER_NAME" "$GIT_NAME" "$GIT_EMAIL" "$WORKSPACE_MODE" "$SSH_SECRET_NAME" "$openrouter_url" "$openai_url" "$OLLAMA_BASE_URL"
     verify_sandbox_isolation "$CONTAINER_NAME"
 }
 
@@ -677,8 +696,8 @@ enter_sandbox() {
                 openai) openai_url="$(proxy_base_url openai)" ;;
             esac
         done
-        initialize_sandbox "$name" "$GIT_NAME" "$GIT_EMAIL" "$WORKSPACE_MODE" "$SSH_SECRET_NAME" "$openrouter_url" "$openai_url"
         start_sandbox_bridge "$name"
+        initialize_sandbox "$name" "$GIT_NAME" "$GIT_EMAIL" "$WORKSPACE_MODE" "$SSH_SECRET_NAME" "$openrouter_url" "$openai_url" "$OLLAMA_BASE_URL"
     else
         # No saved configuration. Do not reuse proxy state from an earlier menu action.
         reset_sandbox_config
@@ -863,7 +882,8 @@ Create flow:
   Clone copies hidden files too. Later host changes are not copied into the container.
   Choose whether to route exported OPENROUTER_API_KEY or OPENAI_API_KEY values through the proxy.
   The wizard displays variable names only. The sandbox receives a fake token, not the real key.
-  The sandbox has no network interface. Its only route out is the credential proxy.
+  The sandbox has no network interface. Its only routes out are the credential proxy
+  and the fixed host Ollama bridge at http://containers.internal:11434.
   The proxy forwards supported API requests and selected GitHub and package traffic.
   The wizard asks separately whether to mount an SSH private key.
 

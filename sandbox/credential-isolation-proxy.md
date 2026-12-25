@@ -6,15 +6,27 @@ The sandbox image uses a separate Podman container for this proxy. The proxy con
 
 ## Network design
 
-The development container has no network interface except loopback (`--network none`). It has no route to the internet, to the Podman gateway, or to the host.
+The development container has no network interface except loopback (`--network none`). It has no direct route to the internet, to the Podman gateway, or to the host. A fixed loopback bridge gives it access to one host service. This service is Ollama on port 11434.
 
 The credential proxy listens on a Unix socket. The socket lives in a Podman volume. Only the proxy container and its sandbox mount this volume. Podman does not publish a port for the proxy.
 
-A small bridge program runs inside the sandbox. It listens on `127.0.0.1:8765` and passes each connection to the proxy socket. The sandbox sets `HTTPS_PROXY` to this address. The wizard starts the bridge when it creates, starts, or enters a sandbox.
+A small bridge program runs inside the sandbox. It listens on `127.0.0.1:8765` and passes each connection to the proxy socket. The sandbox sets `HTTPS_PROXY` to this address. A second bridge listens on `127.0.0.1:11434`. The host name `containers.internal` resolves to this loopback address. The wizard starts both bridges when it creates, starts, or enters a sandbox.
 
 An earlier design used an internal Podman network. That network did not block the gateway address. A sandbox on it could reach services on the Podman machine, for example SSH on port 22. The Unix socket design closes this gap.
 
-The proxy accepts API routes for OpenRouter and OpenAI. It adds the real key to an allowlisted API request. It does not accept arbitrary target URLs. It also permits HTTPS tunnels to selected GitHub and package hosts. It rejects other destinations. The proxy refuses request bodies that use chunked transfer encoding. Clients must send `Content-Length`.
+The proxy accepts API routes for OpenRouter and OpenAI. It adds the real key to an allowlisted API request. It does not accept arbitrary target URLs. It also permits HTTPS tunnels to selected GitHub, package, and Google Search hosts. It rejects other destinations.
+
+For Ollama, the proxy accepts requests only when the host header is `containers.internal:11434`. It forwards allowed model discovery and inference paths to `host.containers.internal:11434`. It does not forward other host names or ports. Pi uses `http://containers.internal:11434/v1`. The wizard discovers the host model list through `/api/tags`.
+
+The proxy refuses request bodies that use chunked transfer encoding. Clients must send `Content-Length`.
+
+## Browser and worker access
+
+Pi and every `/gvs` worker can use Chromium through `chrome-devtools-mcp`. Chromium starts on demand. It uses a temporary profile and the loopback proxy at `127.0.0.1:8765`. The browser stops at session shutdown and after 10 minutes without tool calls.
+
+Every worker role can write files and run shell commands. This includes planning, review, and finalization. These roles were read-only before this change. Review files independently because a worker summary is not a security boundary.
+
+Browser tools do not bypass the network rules. The sandbox still has only loopback. The proxy still allows only listed destinations. Google Search is allowed. Other websites require an explicit proxy allowlist change. Browser JavaScript runs with the permissions of the sandbox user. Do not treat browser script or file URL options as a security sandbox.
 
 ## Create a sandbox
 
@@ -45,7 +57,7 @@ curl -i https://openrouter.ai
 
 The first command prints a fake token. It does not print the real key. The second command fails because the sandbox has no direct network access.
 
-The wizard runs a check after it creates a sandbox. The check confirms that loopback is the only network interface, that a direct connection to the internet fails, and that the proxy answers through the bridge. If the check fails, the wizard reports an error. Remove the sandbox with `rm`.
+The wizard runs a check after it creates a sandbox. The check confirms that loopback is the only network interface. It also confirms that a direct connection to the internet fails. The proxy and Ollama must answer through their bridges. If the check fails, the wizard reports an error. Remove the sandbox with `rm`.
 
 The sandbox can send an API request through the proxy. The proxy checks the fake token and forwards supported paths to the provider. Code in the sandbox can use this service and spend the key's quota, but it cannot read the key.
 
@@ -77,6 +89,6 @@ The proxy accepts API calls from code in the sandbox. Set provider quota limits 
 
 Allowed hosts can carry data out of the sandbox. For example, code can use `api.github.com` or `github.com` with the SSH key or a saved GitHub login to send data to a repository or gist that you do not control. Credential isolation protects API keys. It does not stop code from copying files that it can read.
 
-The proxy allows HTTPS connections only to selected GitHub and package hosts, and to `pi.dev` for `pi update`. It blocks direct internet access to other hosts. Add a destination to the proxy allowlist only when the sandbox needs it.
+The proxy allows HTTPS connections only to selected GitHub, package, and Google Search hosts. It also allows `pi.dev` for `pi update`. Google Search uses `google.com` and `www.google.com` on port 443. The tunnel allows all HTTPS paths on these hosts, not only `/search`. Google sees the search text and the proxy container's network address. Websites in the search results remain blocked. Chromium uses this same proxy and allowlist. The proxy also allows the fixed Ollama routes to the host on port 11434. It blocks direct internet access to other hosts. It also blocks direct access to other host ports. Add a destination to the proxy allowlist only when the sandbox needs it.
 
 This setup does not update existing containers. Remove and recreate each sandbox that received a real API key. Remove old API-key secrets after no container uses them. Rotate a key if untrusted code could read it.
